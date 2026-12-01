@@ -15,10 +15,13 @@ async def sync_all_dialogs(
     on_chat_done: Callable[[str, int, int], None] | None = None,
     delay: float = 1.0,
     max_chats: int | None = None,
+    full: bool = False,
+    should_yield: Callable[[], bool] | None = None,
+    wait: float | None = None,
 ) -> dict:
-    """Sync all dialogs; returns the sync_all pass report."""
+    """Sync changed dialogs (or all with full=True); returns the pass report."""
     with MessageDB() as db:
-        async with connect() as client:
+        async with connect(wait=wait) as client:
             return await sync_all(
                 client,
                 db,
@@ -26,6 +29,8 @@ async def sync_all_dialogs(
                 on_chat_done=on_chat_done,
                 delay=delay,
                 max_chats=max_chats,
+                full=full,
+                should_yield=should_yield,
             )
 
 

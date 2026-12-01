@@ -31,9 +31,12 @@ local and cheap; only sync and file download touch Telegram.
    ask the user how deep to go.
 3. **Never pull more than 200 messages into context without a brief.**
    Prefer `--yaml` everywhere — it is compact and parseable.
-4. **Freshness:** the index is as fresh as the last sync. Before analyzing
-   a specific chat run `tg sync "CHAT"` (incremental, fast). A background
-   initial sync may still be running on a new install — data can be partial.
+4. **Freshness:** the index is as fresh as the last sync. With
+   `tg autosync` armed it lags Telegram by a few minutes at most
+   (`tg autosync status` shows the last pass). Before analyzing a specific
+   chat run `tg sync "CHAT"` (incremental, fast) for an up-to-the-second
+   view. A background initial sync may still be running on a new install —
+   data can be partial.
 5. **Files:** `tg files CHAT --download` stores files and extracts text
    into `text_path` (pdf, docx, xlsx, pptx, csv…). Read `text_path` for
    documents; read images directly with your vision (Read tool).
@@ -43,10 +46,11 @@ local and cheap; only sync and file download touch Telegram.
    endpoint (plain text/CSV); the original URL returns a JS shell.
    `kind=tme` links are Telegram messages — resolve via
    `tg thread --url <link>`, not via web fetch.
-7. **One session per account.** If a command that connects (sync, files
-   --download, send) fails with a database-lock / session error, another
-   process is using the session (e.g. initial sync). Tell the user and
-   retry later; never retry in a loop.
+7. **One session per account.** Commands that connect (sync, files
+   --download, send, status) wait automatically while a background pass
+   hands the session over — a "waiting…" line is normal. If one still
+   fails with "session is busy", a long-running job holds it (e.g.
+   `tg listen`): tell the user and retry later; never retry in a loop.
 8. **Privacy:** chat content is personal data. Quote only what the task
    needs; do not copy large excerpts into artifacts or commit them to git.
 9. **Missing CLI:** if `tg` is not on PATH (skill installed via the

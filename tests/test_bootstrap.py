@@ -119,10 +119,10 @@ class TestRun:
         bs.write_marker(delay=0, limit=10)
 
         @asynccontextmanager
-        async def fake_connect():
+        async def fake_connect(wait=None):
             yield object()
 
-        async def fake_sync_all(client, db, limit_per_chat, delay):
+        async def fake_sync_all(client, db, limit_per_chat, delay, should_yield=None):
             assert limit_per_chat == 10
             assert delay == 0
             return {
@@ -177,7 +177,7 @@ class TestRun:
         bs.write_marker(delay=0, limit=10)
 
         @asynccontextmanager
-        async def fake_connect():
+        async def fake_connect(wait=None):
             yield object()
 
         async def failing_sync_all(client, db, limit_per_chat, delay):

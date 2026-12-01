@@ -248,7 +248,9 @@ class TestRefreshAndSyncFirst:
     def test_refresh_yaml(self, runner, monkeypatch):
         import tg_cli.cli.tg as tg_mod
 
-        async def fake_sync_all_dialogs(*, limit, on_chat_done=None, delay=1.0, max_chats=None):
+        async def fake_sync_all_dialogs(
+            *, limit, on_chat_done=None, delay=1.0, max_chats=None, full=False, **kw
+        ):
             assert limit == 5000
             return {
                 "enumerated": True,
@@ -277,7 +279,7 @@ class TestStatus:
     def _patch_auth(self, monkeypatch, payload):
         import tg_cli.client as client_mod
 
-        async def fake_check_auth():
+        async def fake_check_auth(wait=None):
             return payload
 
         monkeypatch.setattr(client_mod, "check_auth", fake_check_auth)

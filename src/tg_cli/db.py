@@ -38,7 +38,24 @@ CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(sender_name);
 
 # Schema v2: attachments, links, threads, FTS5 (fork additions).
 # Schema v3: sync_gaps — gap-safe incremental sync cursors (#22).
-_SCHEMA_VERSION = 3
+# Schema v4: chat_sync_state + sync_meta — delta refresh (only changed chats).
+_SCHEMA_VERSION = 4
+
+_MIGRATION_V4_STATEMENTS = [
+    # Per-dialog checkpoint for delta refresh. seen_top_id is the dialog's
+    # top message id at the last enumeration; synced_top_id is the newest id
+    # a sync has fully covered. seen > synced means "changed, not yet
+    # fetched" — the chat stays pending across passes until a sync lands.
+    """CREATE TABLE IF NOT EXISTS chat_sync_state (
+        chat_id       INTEGER PRIMARY KEY,
+        chat_name     TEXT,
+        seen_top_id   INTEGER NOT NULL DEFAULT 0,
+        synced_top_id INTEGER NOT NULL DEFAULT 0,
+        seen_at       TEXT,
+        synced_at     TEXT
+    )""",
+    "CREATE TABLE IF NOT EXISTS sync_meta (key TEXT PRIMARY KEY, value TEXT)",
+]
 
 _MIGRATION_V3_STATEMENTS = [
     """CREATE TABLE IF NOT EXISTS sync_gaps (
@@ -147,6 +164,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 _MIGRATION_V2_STATEMENTS
                 + _MIGRATION_FTS_STATEMENTS
                 + _MIGRATION_V3_STATEMENTS
+                + _MIGRATION_V4_STATEMENTS
             ):
                 conn.execute(stmt)
             conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
@@ -788,6 +806,9 @@ class MessageDB:
             gaps = self.conn.execute(
                 "DELETE FROM sync_gaps WHERE chat_id = ?", (chat_id,)
             ).rowcount
+            # Forget the delta checkpoint too, or the next refresh would see
+            # the chat as "unchanged" and never refill it.
+            self.conn.execute("DELETE FROM chat_sync_state WHERE chat_id = ?", (chat_id,))
         return {
             "messages": msgs,
             "attachments": atts,
@@ -1053,7 +1074,7 @@ class MessageDB:
                 (new_id, old_id),
             )
             moved = max(cur.rowcount, 0)
-            for table in ("attachments", "links", "sync_gaps"):
+            for table in ("attachments", "links", "sync_gaps", "chat_sync_state"):
                 self.conn.execute(
                     f"UPDATE OR IGNORE {table} SET chat_id = ? WHERE chat_id = ?",
                     (new_id, old_id),
@@ -1125,6 +1146,88 @@ class MessageDB:
     def delete_gap(self, gap_id: int) -> None:
         self.conn.execute("DELETE FROM sync_gaps WHERE id = ?", (gap_id,))
         self.conn.commit()
+
+    def chats_with_gaps(self, kind: str = "gap") -> set[int]:
+        rows = self.conn.execute(
+            "SELECT DISTINCT chat_id FROM sync_gaps WHERE kind = ?", (kind,)
+        ).fetchall()
+        return {r[0] for r in rows}
+
+    # ─────────────────── delta refresh checkpoints ───────────────────
+
+    def get_last_msg_ids(self) -> dict[int, int]:
+        """MAX(msg_id) per chat in one covering-index scan."""
+        rows = self.conn.execute(
+            "SELECT chat_id, MAX(msg_id) FROM messages"
+            " WHERE platform = 'telegram' GROUP BY chat_id"
+        ).fetchall()
+        return {r[0]: r[1] for r in rows}
+
+    def get_chat_sync_states(self) -> dict[int, dict]:
+        rows = self.conn.execute("SELECT * FROM chat_sync_state").fetchall()
+        return {r["chat_id"]: dict(r) for r in rows}
+
+    def mark_chats_seen(self, rows: list[tuple[int, str | None, int, bool]]) -> None:
+        """Record enumerated dialogs: (chat_id, name, top_id, up_to_date).
+
+        up_to_date means the index already holds everything up to top_id,
+        so the checkpoint advances without a fetch (first delta pass after
+        an upgrade, chats whose top message is a skipped service message).
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        with self.conn:
+            self.conn.executemany(
+                """INSERT INTO chat_sync_state
+                       (chat_id, chat_name, seen_top_id, synced_top_id, seen_at, synced_at)
+                   VALUES (?1, ?2, ?3, CASE WHEN ?4 THEN ?3 ELSE 0 END, ?5,
+                           CASE WHEN ?4 THEN ?5 END)
+                   ON CONFLICT(chat_id) DO UPDATE SET
+                       chat_name = coalesce(excluded.chat_name, chat_name),
+                       seen_top_id = excluded.seen_top_id,
+                       seen_at = excluded.seen_at,
+                       synced_top_id = CASE WHEN ?4
+                           THEN max(synced_top_id, excluded.seen_top_id)
+                           ELSE synced_top_id END,
+                       synced_at = CASE WHEN ?4 THEN excluded.seen_at ELSE synced_at END""",
+                [(cid, name, top, 1 if ok else 0, now) for cid, name, top, ok in rows],
+            )
+
+    def mark_chat_synced(self, chat_id: int, chat_name: str | None, top_id: int) -> None:
+        """A sync covered everything up to top_id for this chat."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self.conn:
+            self.conn.execute(
+                """INSERT INTO chat_sync_state
+                       (chat_id, chat_name, seen_top_id, synced_top_id, seen_at, synced_at)
+                   VALUES (?1, ?2, ?3, ?3, ?4, ?4)
+                   ON CONFLICT(chat_id) DO UPDATE SET
+                       chat_name = coalesce(excluded.chat_name, chat_name),
+                       synced_top_id = max(synced_top_id, excluded.synced_top_id),
+                       seen_top_id = max(seen_top_id, excluded.synced_top_id),
+                       synced_at = excluded.synced_at""",
+                (chat_id, chat_name, top_id, now),
+            )
+
+    def forget_chat_states(self, chat_ids) -> None:
+        ids = [(cid,) for cid in chat_ids]
+        if ids:
+            with self.conn:
+                self.conn.executemany("DELETE FROM chat_sync_state WHERE chat_id = ?", ids)
+
+    def get_meta(self, key: str) -> str | None:
+        row = self.conn.execute("SELECT value FROM sync_meta WHERE key = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_meta(self, key: str, value: str | None) -> None:
+        with self.conn:
+            if value is None:
+                self.conn.execute("DELETE FROM sync_meta WHERE key = ?", (key,))
+            else:
+                self.conn.execute(
+                    "INSERT INTO sync_meta (key, value) VALUES (?, ?)"
+                    " ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (key, value),
+                )
 
     def count_gaps(self, kind: str = "gap", chat_id: int | None = None) -> int:
         query = "SELECT COUNT(*) FROM sync_gaps WHERE kind = ?"

@@ -308,7 +308,7 @@ def _offer_autosync(interactive: bool) -> None:
         "\nThe bridge reads the local index; a scheduled refresh keeps it fresh."
     )
     if click.confirm(
-        "Refresh the index automatically (tg autosync, every 15 min)?", default=True
+        "Refresh the index automatically (tg autosync, every 5 min)?", default=True
     ):
         from .tg import tg_autosync_start
 

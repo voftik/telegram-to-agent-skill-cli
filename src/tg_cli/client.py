@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import random
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from telethon import TelegramClient, events
 from telethon.errors import FloodWaitError
+from telethon.tl.tlobject import TLObject
 from telethon.tl.types import Channel, Chat, User
 
 from .config import (
@@ -21,6 +23,7 @@ from .config import (
 from .console import console
 from .db import MessageDB
 from .extract import extract_message_meta
+from .sessionlock import session_lock
 
 log = logging.getLogger(__name__)
 
@@ -85,8 +88,27 @@ _default_api_warned = False
 
 
 @asynccontextmanager
-async def connect() -> AsyncGenerator[TelegramClient, None]:
-    """Async context manager for Telegram client — single connection, reuse within scope."""
+async def connect(wait: float | None = None) -> AsyncGenerator[TelegramClient, None]:
+    """Async context manager for Telegram client — single connection, reuse within scope.
+
+    Holds the cross-process session lock for the whole scope (see
+    sessionlock): interactive callers wait for it (wait=None → default,
+    asking background workers to yield); background workers pass wait=0
+    and get SessionBusyError instead of queueing.
+    """
+    def _on_wait() -> None:
+        console.print(
+            "[dim]Telegram session is busy (background sync) — "
+            "asked it to yield, waiting…[/dim]"
+        )
+
+    with session_lock(wait, on_wait=_on_wait):
+        async with _connect_unlocked() as client:
+            yield client
+
+
+@asynccontextmanager
+async def _connect_unlocked() -> AsyncGenerator[TelegramClient, None]:
     global _default_api_warned
     api_id, api_hash = get_api_credentials()
 
@@ -128,13 +150,41 @@ def _harden_session_files() -> None:
         harden_path(base.with_suffix(suffix))
 
 
-async def check_auth() -> dict:
+async def check_auth(wait: float | None = None) -> dict:
     """Non-interactive authentication probe for `tg status` (#32).
 
     Connects WITHOUT Telethon's start() so a missing session can never
     prompt for phone/code — safe for installers and agents. Distinguishes
-    "not authorized" from "network unreachable".
+    "not authorized" from "network unreachable". When another tg process
+    holds the session past `wait`, reports busy=True with the cached
+    identity instead of a misleading "database is locked".
     """
+    from .sessionlock import SessionBusyError
+
+    try:
+        with session_lock(wait):
+            return await _check_auth_unlocked()
+    except SessionBusyError as e:
+        me = load_cached_me()
+        info = {
+            "authenticated": me is not None,
+            "reachable": True,
+            "busy": True,
+            "error": None if me else str(e),
+        }
+        if me:
+            first, _, last = (me.get("name") or "").partition(" ")
+            info.update(
+                id=me.get("id"),
+                first_name=first,
+                last_name=last,
+                username=me.get("username") or "",
+                phone="",
+            )
+        return info
+
+
+async def _check_auth_unlocked() -> dict:
     try:
         api_id, api_hash = get_api_credentials()
     except RuntimeError as e:
@@ -408,6 +458,26 @@ async def _ingest_range(
         ingest.flush()
 
 
+async def _resolve_peer(client: TelegramClient, chat):
+    """Entity for `chat` — without a network round-trip when the caller
+    already holds a resolved peer (dialog entity / cached InputPeer).
+
+    client.get_entity() on an entity object still issues GetUsers/
+    GetChannels per call; across thousands of dialogs that doubled the
+    request count of every refresh pass."""
+    if isinstance(chat, TLObject):
+        return chat
+    return await client.get_entity(chat)
+
+
+def _peer_name(entity, fallback) -> str:
+    return (
+        getattr(entity, "title", None)
+        or getattr(entity, "first_name", None)
+        or str(fallback)
+    )
+
+
 async def fetch_history(
     client: TelegramClient,
     chat: str | int,
@@ -416,6 +486,9 @@ async def fetch_history(
     on_progress: Callable[[int], None] | None = None,
     min_id: int = 0,
     batch_delay: float = 0,
+    *,
+    chat_id: int | None = None,
+    chat_name: str | None = None,
 ) -> dict:
     """Fetch history newest-first and store it, gap-safely.
 
@@ -433,13 +506,12 @@ async def fetch_history(
 
     try:
         try:
-            entity = await client.get_entity(chat)
+            entity = await _resolve_peer(client, chat)
         except Exception as e:
             return {"stored": 0, "seen": 0, "status": "failed", "error": str(e)}
-        chat_name = (
-            getattr(entity, "title", None) or getattr(entity, "first_name", None) or str(chat)
-        )
-        chat_id = marked_peer_id(entity)
+        chat_name = chat_name or _peer_name(entity, chat)
+        if chat_id is None:
+            chat_id = marked_peer_id(entity)
         _remap_legacy_chat_id(db, entity, chat_id)
 
         ingest = _Ingest(db, chat_id, chat_name)
@@ -499,6 +571,8 @@ async def fill_gaps(
     kind: str = "gap",
     limit: int = 2000,
     batch_delay: float = 0,
+    chat_id: int | None = None,
+    chat_name: str | None = None,
 ) -> dict:
     """Heal recorded gap/backfill cursors for one chat.
 
@@ -508,12 +582,13 @@ async def fill_gaps(
     Returns {"stored", "closed", "remaining", "error"}.
     """
     try:
-        entity = await client.get_entity(chat)
+        entity = await _resolve_peer(client, chat)
     except Exception as e:
         return {"stored": 0, "closed": 0, "remaining": -1, "error": str(e)}
-    chat_id = marked_peer_id(entity)
+    if chat_id is None:
+        chat_id = marked_peer_id(entity)
     _remap_legacy_chat_id(db, entity, chat_id)
-    chat_name = getattr(entity, "title", None) or getattr(entity, "first_name", None) or str(chat)
+    chat_name = chat_name or _peer_name(entity, chat)
 
     stored = 0
     closed = 0
@@ -725,6 +800,46 @@ async def download_attachments(
     return results + rejected
 
 
+# Delta refresh tuning. A dialog whose top message predates the previous
+# scan (minus a clock-skew margin) cannot hold anything that scan missed;
+# GetDialogs returns dialogs newest-first, so enumeration stops there.
+_DELTA_MARGIN = timedelta(minutes=10)
+# Safety net: re-enumerate every dialog this often even in delta mode.
+FULL_SCAN_INTERVAL = timedelta(hours=6)
+
+_META_LAST_SCAN = "last_scan_started_at"
+_META_LAST_FULL_SCAN = "last_full_scan_at"
+_META_FORCE_FULL = "force_full_scan"
+META_LAST_PASS = "last_pass"
+
+
+def _dialog_top_id(dialog) -> int | None:
+    raw = getattr(dialog, "dialog", None)
+    top = getattr(raw, "top_message", None)
+    if isinstance(top, int):
+        return top
+    msg = getattr(dialog, "message", None)
+    msg_id = getattr(msg, "id", None)
+    return msg_id if isinstance(msg_id, int) else None
+
+
+def _dialog_date(dialog) -> datetime | None:
+    date = getattr(dialog, "date", None)
+    if not isinstance(date, datetime):
+        return None
+    return date if date.tzinfo else date.replace(tzinfo=timezone.utc)
+
+
+def _parse_ts(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        ts = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+
+
 async def sync_all(
     client: TelegramClient,
     db: MessageDB,
@@ -732,29 +847,68 @@ async def sync_all(
     on_chat_done: Callable[[str, int, int], None] | None = None,
     delay: float = 1.0,
     max_chats: int | None = None,
-) -> dict[str, int]:
-    """Sync all chats in the database using a single connection.
+    *,
+    full: bool = False,
+    should_yield: Callable[[], bool] | None = None,
+) -> dict:
+    """Refresh the index from Telegram — by default only chats that changed.
 
-    Args:
-        on_chat_done: Callback(chat_name, new_count, total_in_chat)
-        delay: Seconds to wait between each chat sync (with ±20% jitter).
-            Set to 0 to disable. Helps avoid triggering Telegram rate limits.
-        max_chats: Max number of chats to sync per run. None = no limit.
+    Delta algorithm (one connection, cheap by construction):
 
-    Returns a pass report; "results" is keyed by chat_id:
+    1. Enumerate dialogs newest-first. Each dialog carries its top message
+       id; a chat is *dirty* when that id is beyond what the index already
+       covers (chat_sync_state / stored messages), when it has open
+       integrity gaps, or when an earlier pass saw it change but did not
+       finish it. Clean chats cost nothing — no history request, no delay.
+    2. Stop enumerating at the first non-pinned dialog older than the
+       previous scan (minus a margin): everything after it is older still.
+       Every FULL_SCAN_INTERVAL (or with full=True) the whole list is
+       enumerated as a safety net.
+    3. Fetch only dirty chats; chats left pending by earlier passes but not
+       reached by this enumeration are resolved from the session's entity
+       cache (no extra request).
+
+    full=True additionally fetches *every* dialog (the pre-delta behaviour).
+    should_yield is polled between chats; when it returns True the pass
+    stops early (background workers yield the session to interactive
+    commands) and the rest stays pending for the next pass.
+
+    Returns a pass report; "results" is keyed by chat_id (fetched chats):
         {
           "enumerated": bool,     # dialog listing itself succeeded
           "error": str | None,    # enumeration error when not enumerated
+          "mode": "delta" | "full-scan" | "full",
+          "scanned": int,         # dialogs examined during enumeration
+          "unchanged": int,       # clean dialogs skipped (counted in "ok")
+          "synced": int,          # chats whose history was fetched
+          "deferred": int,        # dirty chats left for the next pass
+          "yielded": bool,        # stopped early via should_yield
           "total": int, "ok": int, "partial": int, "failed": int,
           "new_messages": int,
           "results": {chat_id: {"name", "new", "status", "error"}},
         }
-    A pass proves nothing when "enumerated" is False or "failed" > 0 —
-    callers (bootstrap) must not treat such a pass as a completed sync.
+    A pass proves nothing when "enumerated" is False, "failed" > 0 or
+    "deferred" > 0 — callers (bootstrap) must not treat it as complete.
     """
+    started = datetime.now(timezone.utc)
+    last_scan = _parse_ts(db.get_meta(_META_LAST_SCAN))
+    last_full = _parse_ts(db.get_meta(_META_LAST_FULL_SCAN))
+    full_scan = (
+        full
+        or last_scan is None
+        or last_full is None
+        or started - last_full > FULL_SCAN_INTERVAL
+        or db.get_meta(_META_FORCE_FULL) is not None
+    )
     report: dict = {
         "enumerated": False,
         "error": None,
+        "mode": "full" if full else ("full-scan" if full_scan else "delta"),
+        "scanned": 0,
+        "unchanged": 0,
+        "synced": 0,
+        "deferred": 0,
+        "yielded": False,
         "total": 0,
         "ok": 0,
         "partial": 0,
@@ -762,29 +916,97 @@ async def sync_all(
         "new_messages": 0,
         "results": {},
     }
-    stored_chats = {c["chat_id"]: c for c in db.get_chats()}
-    dialog_cache: dict[int, tuple[object, str]] = {}
+
+    states = db.get_chat_sync_states()
+    last_ids = db.get_last_msg_ids()
+    gap_chats = db.chats_with_gaps(kind="gap")
+    pending = {
+        cid for cid, st in states.items() if st["seen_top_id"] > st["synced_top_id"]
+    } | gap_chats
+    stop_before = None if full_scan else last_scan - _DELTA_MARGIN
+
+    # (chat_id, entity, name, top_id)
+    work: list[tuple[int, object, str, int | None]] = []
+    seen_rows: list[tuple[int, str | None, int, bool]] = []
+    seen_ids: set[int] = set()
+    stopped_early = False
     try:
         async for dialog in client.iter_dialogs():
             entity = dialog.entity
-            dialog_cache[marked_peer_id(entity)] = (entity, dialog.name)
+            chat_id = marked_peer_id(entity)
+            if chat_id in seen_ids:
+                continue
+            seen_ids.add(chat_id)
+            name = dialog.name or (states.get(chat_id) or {}).get("chat_name") or str(chat_id)
+            top = _dialog_top_id(dialog)
+            covered = max(
+                (states.get(chat_id) or {}).get("synced_top_id", 0),
+                last_ids.get(chat_id, 0),
+            )
+            dirty = full or top is None or top > covered or chat_id in pending
+            if top is not None:
+                seen_rows.append((chat_id, name, top, not dirty))
+            if dirty:
+                work.append((chat_id, entity, name, top))
+            else:
+                report["unchanged"] += 1
+            report["scanned"] += 1
+
+            date = _dialog_date(dialog)
+            if (
+                stop_before is not None
+                and date is not None
+                and not getattr(dialog, "pinned", False)
+                and date < stop_before
+            ):
+                stopped_early = True
+                break
     except Exception as e:
         # A failed enumeration must never look like an empty-but-successful
-        # pass (#19) — report it explicitly.
+        # pass (#19) — report it explicitly. Checkpoints stay untouched.
         report["error"] = f"dialog enumeration failed: {e}"
         return report
     report["enumerated"] = True
 
-    items = list(dialog_cache.items())
-    if max_chats is not None:
-        items = items[:max_chats]
-    report["total"] = len(items)
+    db.mark_chats_seen(seen_rows)
+    db.set_meta(_META_LAST_SCAN, started.isoformat())
+    if stopped_early:
+        # Chats an earlier pass saw change (or left with gaps) that this
+        # enumeration did not reach: resolve them from the session cache.
+        leftovers = (pending - seen_ids) & states.keys()
+    else:
+        # The whole dialog list was seen: a known chat missing from it was
+        # left or deleted — forget its checkpoint instead of retrying it.
+        db.forget_chat_states(states.keys() - seen_ids)
+        db.set_meta(_META_LAST_FULL_SCAN, started.isoformat())
+        db.set_meta(_META_FORCE_FULL, None)
+        leftovers = set()
 
-    for idx, (chat_id, (entity, dialog_name)) in enumerate(items):
-        chat_info = stored_chats.get(chat_id, {})
-        chat_name = chat_info.get("chat_name") or dialog_name or str(chat_id)
-        last_id = db.get_last_msg_id(chat_id) or 0
+    for chat_id in sorted(leftovers):
+        st = states.get(chat_id) or {}
+        try:
+            entity = await client.get_input_entity(chat_id)
+        except Exception as e:
+            log.debug("pending chat %s not in entity cache: %s", chat_id, e)
+            # Not resolvable offline — let the next pass enumerate everything.
+            db.set_meta(_META_FORCE_FULL, "1")
+            report["deferred"] += 1
+            continue
+        work.append((chat_id, entity, st.get("chat_name") or str(chat_id), None))
 
+    if max_chats is not None and len(work) > max_chats:
+        report["deferred"] += len(work) - max_chats
+        work = work[:max_chats]
+
+    report["ok"] = report["unchanged"]
+    report["total"] = report["unchanged"]
+    for idx, (chat_id, entity, chat_name, top) in enumerate(work):
+        if should_yield is not None and should_yield():
+            report["yielded"] = True
+            report["deferred"] += len(work) - idx
+            break
+
+        last_id = last_ids.get(chat_id, 0)
         # Progressive sync: use lower limit for first-time chat sync
         effective_limit = limit_per_chat
         if last_id == 0 and limit_per_chat > _FIRST_SYNC_LIMIT:
@@ -795,8 +1017,11 @@ async def sync_all(
         try:
             # Heal integrity gaps left by earlier capped/interrupted passes
             # before advancing the checkpoint further (#22).
-            if db.count_gaps(kind="gap", chat_id=chat_id):
-                gap_res = await fill_gaps(client, db, entity, limit=effective_limit)
+            if chat_id in gap_chats:
+                gap_res = await fill_gaps(
+                    client, db, entity, limit=effective_limit,
+                    chat_id=chat_id, chat_name=chat_name,
+                )
                 new_count += gap_res["stored"]
                 if gap_res["error"]:
                     raise RuntimeError(gap_res["error"])
@@ -807,6 +1032,8 @@ async def sync_all(
                 limit=effective_limit,
                 db=db,
                 min_id=last_id,
+                chat_id=chat_id,
+                chat_name=chat_name,
             )
             new_count += res["stored"]
             status = res["status"]
@@ -816,25 +1043,52 @@ async def sync_all(
             error = str(e)
             console.print(f"  [red]✗ {chat_name}: {e}[/red]")
 
+        # Advance the checkpoint: a complete fetch covers the dialog's top
+        # message even when it was a skipped service message; otherwise
+        # only what actually landed in the index counts.
+        stored_top = db.get_last_msg_id(chat_id) or 0
+        if status == "complete":
+            db.mark_chat_synced(chat_id, chat_name, max(stored_top, top or 0))
+        elif stored_top:
+            db.mark_chat_synced(chat_id, chat_name, stored_top)
+
         report["results"][chat_id] = {
             "name": chat_name,
             "new": new_count,
             "status": status,
             "error": error,
         }
+        report["synced"] += 1
+        report["total"] += 1
         report["new_messages"] += new_count
         key = status if status in ("ok", "partial", "failed") else "ok"
         if status == "complete":
             key = "ok"
         report[key] += 1
         if on_chat_done and status != "failed":
-            on_chat_done(chat_name, new_count, chat_info.get("msg_count", 0) + new_count)
+            on_chat_done(chat_name, new_count, db.count(chat_id))
 
         # Anti-ban: sleep with random jitter between chat syncs
-        if delay > 0 and idx < report["total"] - 1:
+        if delay > 0 and idx < len(work) - 1:
             jitter = delay * random.uniform(-0.2, 0.2)
             await asyncio.sleep(delay + jitter)
 
+    db.set_meta(
+        META_LAST_PASS,
+        json.dumps(
+            {
+                "started_at": started.isoformat(),
+                "finished_at": datetime.now(timezone.utc).isoformat(),
+                **{
+                    k: report[k]
+                    for k in (
+                        "mode", "scanned", "unchanged", "synced", "deferred",
+                        "yielded", "failed", "new_messages",
+                    )
+                },
+            }
+        ),
+    )
     return report
 
 

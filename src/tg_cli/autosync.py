@@ -7,7 +7,10 @@ the index fresh for desktop chat apps served by the read-only MCP
 bridge, which never syncs by itself.
 
 The worker steps aside while the bootstrap initial sync is pending
-(both would fight over the single Telethon session).
+(both would fight over the single Telethon session), skips a tick when an
+interactive command holds the session, and yields mid-pass when one asks
+for it (see sessionlock). Each pass is a delta refresh: only chats whose
+top message moved are fetched (see client.sync_all).
 """
 
 from __future__ import annotations
@@ -21,7 +24,10 @@ from .config import get_data_dir
 
 LABEL = "dev.tg-cli.refresh"
 _UNIT_BASE = "tg-cli-refresh"
-DEFAULT_INTERVAL_MIN = 15
+# Delta passes take seconds (only changed chats are fetched), so a short
+# interval is cheap: ~1 GetDialogs request plus one history request per
+# chat that actually received messages.
+DEFAULT_INTERVAL_MIN = 5
 _LOG_MAX_BYTES = 512 * 1024
 _LOG_KEEP_BYTES = 64 * 1024
 

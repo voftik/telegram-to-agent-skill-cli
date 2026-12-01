@@ -383,7 +383,7 @@ class TestMigrationSafety:
         assert errors == []
 
         db = MessageDB(path)
-        assert db.conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert db.conn.execute("PRAGMA user_version").fetchone()[0] == 4
         assert db.search("параллельная") != []
         db.close()
 

@@ -277,8 +277,20 @@ def tg_sync(chat: str, limit: int, as_json: bool, as_yaml: bool):
     type=click.IntRange(min=1),
     help="Max number of chats to sync per run (default: all)",
 )
+@click.option(
+    "--full",
+    is_flag=True,
+    help="Re-check every dialog's history, not only chats that changed.",
+)
 @structured_output_options
-def tg_sync_all(limit: int, delay: float, max_chats: int | None, as_json: bool, as_yaml: bool):
+def tg_sync_all(
+    limit: int,
+    delay: float,
+    max_chats: int | None,
+    full: bool,
+    as_json: bool,
+    as_yaml: bool,
+):
     """Sync all currently available Telegram dialogs with a single connection."""
 
     async def _run():
@@ -297,7 +309,11 @@ def tg_sync_all(limit: int, delay: float, max_chats: int | None, as_json: bool, 
             on_chat_done = _on_chat_done
 
         return await sync_all_dialogs(
-            limit=limit, on_chat_done=on_chat_done, delay=delay, max_chats=max_chats
+            limit=limit,
+            on_chat_done=on_chat_done,
+            delay=delay,
+            max_chats=max_chats,
+            full=full,
         )
 
     report = _run_async(_run())
@@ -319,10 +335,15 @@ def _finish_sync_report(report: dict, *, as_json: bool, as_yaml: bool) -> None:
         console.print(f"[red]✗ {report['error']}[/red]")
         raise SystemExit(1)
     console.print(
-        f"\n[green]✓[/green] Synced {report['new_messages']} new messages across "
-        f"{report['total']} chats (ok: {report['ok']}, partial: {report['partial']},"
-        f" failed: {report['failed']})"
+        f"\n[green]✓[/green] Synced {report['new_messages']} new messages:"
+        f" {report.get('synced', report['total'])} changed chats fetched,"
+        f" {report.get('unchanged', 0)} unchanged skipped"
+        f" (partial: {report['partial']}, failed: {report['failed']})"
     )
+    if report.get("deferred"):
+        console.print(
+            f"[yellow]{report['deferred']} chats deferred to the next pass[/yellow]"
+        )
     for r in list(failed_chats.values())[:10]:
         console.print(f"  [red]✗ {escape(r['name'] or '')}: {escape(str(r['error']))}[/red]")
     if not ok_pass:
@@ -349,8 +370,20 @@ def _finish_sync_report(report: dict, *, as_json: bool, as_yaml: bool) -> None:
     type=click.IntRange(min=1),
     help="Max number of chats to sync per run (default: all)",
 )
+@click.option(
+    "--full",
+    is_flag=True,
+    help="Re-check every dialog's history, not only chats that changed.",
+)
 @structured_output_options
-def tg_refresh(limit: int, delay: float, max_chats: int | None, as_json: bool, as_yaml: bool):
+def tg_refresh(
+    limit: int,
+    delay: float,
+    max_chats: int | None,
+    full: bool,
+    as_json: bool,
+    as_yaml: bool,
+):
     """Refresh the local cache from all current Telegram dialogs."""
 
     async def _run():
@@ -369,7 +402,11 @@ def tg_refresh(limit: int, delay: float, max_chats: int | None, as_json: bool, a
             on_chat_done = _on_chat_done
 
         return await sync_all_dialogs(
-            limit=limit, on_chat_done=on_chat_done, delay=delay, max_chats=max_chats
+            limit=limit,
+            on_chat_done=on_chat_done,
+            delay=delay,
+            max_chats=max_chats,
+            full=full,
         )
 
     report = _run_async(_run())
@@ -536,7 +573,9 @@ def tg_status(as_json: bool, as_yaml: bool):
     from ..client import check_auth
     from ..update import update_status
 
-    info = asyncio.run(check_auth())
+    # Bounded wait: a background pass yields within seconds; past that we
+    # report busy=True with the cached identity instead of failing.
+    info = asyncio.run(check_auth(wait=30))
 
     payload = {
         "authenticated": info["authenticated"],
@@ -547,6 +586,8 @@ def tg_status(as_json: bool, as_yaml: bool):
     }
     if info.get("config_error"):
         payload["config_error"] = True
+    if info.get("busy"):
+        payload["busy"] = True
     if info["error"]:
         payload["error"] = info["error"]
     if info["authenticated"]:
@@ -563,6 +604,8 @@ def tg_status(as_json: bool, as_yaml: bool):
         console.print(f"[green]✓[/green] Authenticated as [bold]{name or info['id']}[/bold]")
         if info["username"]:
             console.print(f"[dim]@{info['username']}[/dim]")
+        if info.get("busy"):
+            console.print("[dim](session busy with a background sync — cached identity)[/dim]")
     elif info.get("config_error"):
         console.print(f"[red]⚠ Configuration error: {info['error']}[/red]")
     elif not info["reachable"]:
@@ -691,15 +734,28 @@ def tg_bootstrap_run():
     delay = float(state.get("delay", 2.0))
     limit = int(state.get("limit", 5000))
 
+    from ..sessionlock import SessionBusyError, yield_requested
+
     async def _pass():
-        async with connect() as client:
+        # Background priority, like autosync: no queueing for the session,
+        # yield it between chats to interactive commands.
+        async with connect(wait=0) as client:
             with MessageDB() as db:
-                report = await sync_all(client, db, limit_per_chat=limit, delay=delay)
+                report = await sync_all(
+                    client,
+                    db,
+                    limit_per_chat=limit,
+                    delay=delay,
+                    should_yield=yield_requested,
+                )
                 gaps_left = db.count_gaps(kind="gap")
                 return report, gaps_left
 
     try:
         report, gaps_left = asyncio.run(_pass())
+    except SessionBusyError:
+        console.print("bootstrap: session busy (another tg command), will retry")
+        raise SystemExit(1) from None
     except Exception as e:
         console.print(f"bootstrap pass failed, will retry: {e}")
         raise SystemExit(1) from None
@@ -710,13 +766,15 @@ def tg_bootstrap_run():
         report["enumerated"]
         and report["total"] > 0
         and report["failed"] == 0
+        and report.get("deferred", 0) == 0
         and gaps_left == 0
     )
     if not complete:
         console.print(
             "bootstrap pass incomplete, will retry: "
             f"enumerated={report['enumerated']} total={report['total']} "
-            f"failed={report['failed']} gaps={gaps_left} error={report['error']}"
+            f"failed={report['failed']} deferred={report.get('deferred', 0)}"
+            f" gaps={gaps_left} error={report['error']}"
         )
         raise SystemExit(1)
 
@@ -774,7 +832,7 @@ def tg_autosync():
     "--interval",
     type=click.IntRange(min=5),
     default=None,
-    help="Minutes between refreshes (default: 15)",
+    help="Minutes between refreshes (default: 5)",
 )
 @click.option(
     "-n",
@@ -804,36 +862,61 @@ def tg_autosync_start(interval: int | None, limit: int, delay: float):
 @tg_autosync.command("run", hidden=True)
 def tg_autosync_run():
     """Worker invoked by launchd/systemd. Not meant for humans."""
+    import time
+    from datetime import datetime
+
     from .. import autosync as asy
     from .. import bootstrap as bs
+    from ..sessionlock import SessionBusyError, yield_requested
 
+    # Plain click.echo, not rich: the log is not a TTY and rich would
+    # hard-wrap long lines at 80 columns.
     asy.trim_log()
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     if bs.read_marker() is not None:
         # The initial sync owns the Telethon session; step aside quietly.
-        console.print("autosync: bootstrap pass still pending, skipping this tick")
+        click.echo(f"{stamp} autosync: bootstrap pass still pending, skipping this tick")
         return
     state = asy.read_state() or {}
     limit = int(state.get("limit", 2000))
     delay = float(state.get("delay", 1.0))
 
     async def _pass():
-        return await sync_all_dialogs(limit=limit, delay=delay)
+        # Background priority: never queue for the session (wait=0) and
+        # hand it over between chats when an interactive command asks.
+        return await sync_all_dialogs(
+            limit=limit, delay=delay, wait=0, should_yield=yield_requested
+        )
 
+    t0 = time.monotonic()
     try:
-        report = _run_async(_pass())
+        report = asyncio.run(_pass())
+    except SessionBusyError:
+        click.echo(f"{stamp} autosync: session busy (another tg command), skipping this tick")
+        return
     except Exception as e:
-        console.print(f"autosync pass failed, next tick retries: {e}")
+        click.echo(f"{stamp} autosync pass failed, next tick retries: {e}")
         raise SystemExit(1) from None
+    elapsed = time.monotonic() - t0
     # A pass proves nothing when enumeration failed — do not report success.
     if not report.get("enumerated"):
-        console.print(
-            f"autosync pass incomplete, next tick retries: {report.get('error')}"
+        click.echo(
+            f"{stamp} autosync pass incomplete, next tick retries: {report.get('error')}"
         )
         raise SystemExit(1)
     failed = report.get("failed", 0)
-    suffix = f", failed: {failed}" if failed else ""
-    console.print(
-        f"autosync pass: {report.get('total', 0)} chats,"
+    extras = []
+    if report.get("deferred"):
+        extras.append(f"deferred: {report['deferred']}")
+    if report.get("yielded"):
+        extras.append("yielded to an interactive command")
+    if failed:
+        extras.append(f"failed: {failed}")
+    suffix = f", {', '.join(extras)}" if extras else ""
+    click.echo(
+        f"{stamp} autosync pass ({report.get('mode', 'delta')}, {elapsed:.1f}s):"
+        f" scanned {report.get('scanned', report.get('total', 0))} dialogs,"
+        f" fetched {report.get('synced', 0)} changed,"
         f" +{report.get('new_messages', 0)} messages{suffix}"
     )
     if failed:
@@ -844,16 +927,25 @@ def tg_autosync_run():
 @structured_output_options
 def tg_autosync_status(as_json: bool, as_yaml: bool):
     """Is the scheduled refresh armed, and how fresh is the index?"""
+    import json as _json
+
     from .. import autosync as asy
+    from ..client import META_LAST_PASS
     from ..db import MessageDB
 
     state = asy.read_state()
     with MessageDB() as db:
+        raw_pass = db.get_meta(META_LAST_PASS)
+        try:
+            last_pass = _json.loads(raw_pass) if raw_pass else None
+        except ValueError:
+            last_pass = None
         payload = {
             "armed": asy.schedule_installed(),
             "options": state or {},
             "messages_indexed": db.count(),
             "latest_message": db.get_latest_timestamp(),
+            "last_pass": last_pass,
             "log": str(asy.log_path()),
         }
     if emit_structured(payload, as_json=as_json, as_yaml=as_yaml):
@@ -866,6 +958,12 @@ def tg_autosync_status(as_json: bool, as_yaml: bool):
         f"index: {payload['messages_indexed']} messages,"
         f" latest {payload['latest_message'] or 'never'}"
     )
+    if last_pass:
+        console.print(
+            f"last pass: {last_pass.get('finished_at')} ({last_pass.get('mode')}),"
+            f" scanned {last_pass.get('scanned')}, fetched {last_pass.get('synced')},"
+            f" +{last_pass.get('new_messages')} messages"
+        )
 
 
 @tg_autosync.command("stop")

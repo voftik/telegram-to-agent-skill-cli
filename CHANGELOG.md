@@ -2,6 +2,35 @@
 
 All notable changes to this project will be documented in this file.
 
+## 0.9.0 (2026-12-01) — delta refresh
+
+Refresh passes fetch only chats that changed; background sync no longer
+blocks interactive commands.
+
+- Sync: delta refresh for `refresh`, `sync-all`, `autosync` and
+  `bootstrap`. Each dialog's top message id is compared with a per-chat
+  checkpoint (new `chat_sync_state` table, schema v4); unchanged chats
+  cost no request and no anti-ban delay. Dialog enumeration stops at the
+  first non-pinned dialog older than the previous scan; a full
+  enumeration runs every 6 hours as a safety net. Chats that failed or
+  were cut short stay pending until a sync lands. `--full` restores the
+  old "fetch every dialog" pass. On a 4 167-dialog account a pass went
+  from ~70 minutes to seconds
+- Sync: no extra GetUsers/GetChannels round-trip per chat — dialog
+  entities are reused instead of being re-resolved with `get_entity`
+- Session: a cross-process lock (`session.lock`, flock) serialises every
+  Telegram session user. Interactive commands wait for it (up to
+  `TG_SESSION_WAIT`, default 120 s) and ask background workers to yield;
+  autosync and bootstrap never queue, check for yield requests between
+  chats and hand the session over within seconds. No more random
+  "database is locked" / "session is busy" failures during a pass
+- Status: `tg status` waits briefly for the session and otherwise reports
+  `busy: true` with the cached identity instead of a misleading
+  "not authenticated / database is locked"
+- Autosync: default interval 5 minutes (was 15); `refresh.log` gets one
+  timestamped line per pass (mode, duration, dialogs scanned, chats
+  fetched); `tg autosync status` shows the last pass
+
 ## 0.8.0 (2026-08-27) — fork: telegram-to-agent-skill-cli
 
 Built-in credentials by default and desktop chat apps as first-class hosts.
