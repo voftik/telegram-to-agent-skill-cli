@@ -242,8 +242,9 @@ async def test_should_yield_stops_pass_and_leaves_rest_pending(db):
     calls = {"n": 0}
 
     def _yield_after_one():
+        # 3 checks during enumeration, then one per chat before fetching
         calls["n"] += 1
-        return calls["n"] > 1
+        return calls["n"] > 4
 
     report = await _pass(client, db, should_yield=_yield_after_one)
     assert report["yielded"] is True
@@ -333,3 +334,23 @@ async def test_fetch_history_skips_get_entity_for_resolved_peers(db):
     )
     assert res["status"] == "complete"
     assert db.count(-100777) == 1
+
+
+@pytest.mark.asyncio
+async def test_yield_during_enumeration_keeps_watermark_and_pending(db):
+    chats = [_chat(cid, 2, age_hours=cid) for cid in range(1, 6)]
+    client = DeltaClient(chats)
+    await _pass(client, db)
+    watermark = db.get_meta("last_scan_started_at")
+
+    client.chats[1].post(3, "new")
+    db.set_meta("force_full_scan", "1")
+    asked = iter([False, True])  # yield on the second dialog
+    report = await _pass(client, db, should_yield=lambda: next(asked, True))
+    assert report["yielded"] is True and report["synced"] == 0
+    assert report["deferred"] == 1  # chat 1 was seen dirty before yielding
+    assert db.get_meta("last_scan_started_at") == watermark
+
+    nxt = await _pass(client, db)
+    assert set(nxt["results"]) == {1}
+    assert db.get_last_msg_id(1) == 3

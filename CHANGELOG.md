@@ -15,14 +15,15 @@ blocks interactive commands.
   enumeration runs every 6 hours as a safety net. Chats that failed or
   were cut short stay pending until a sync lands. `--full` restores the
   old "fetch every dialog" pass. On a 4 167-dialog account a pass went
-  from ~70 minutes to seconds
+  from ~70 minutes to ~7 seconds (a full enumeration takes ~1 minute)
 - Sync: no extra GetUsers/GetChannels round-trip per chat — dialog
   entities are reused instead of being re-resolved with `get_entity`
 - Session: a cross-process lock (`session.lock`, flock) serialises every
   Telegram session user. Interactive commands wait for it (up to
   `TG_SESSION_WAIT`, default 120 s) and ask background workers to yield;
-  autosync and bootstrap never queue, check for yield requests between
-  chats and hand the session over within seconds. No more random
+  autosync and bootstrap never queue, check for yield requests during
+  dialog enumeration and between chats, and hand the session over within
+  seconds. No more random
   "database is locked" / "session is busy" failures during a pass
 - Status: `tg status` waits briefly for the session and otherwise reports
   `busy: true` with the cached identity instead of a misleading

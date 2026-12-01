@@ -930,8 +930,14 @@ async def sync_all(
     seen_rows: list[tuple[int, str | None, int, bool]] = []
     seen_ids: set[int] = set()
     stopped_early = False
+    yielded_in_scan = False
     try:
         async for dialog in client.iter_dialogs():
+            # A full enumeration is ~40 GetDialogs pages on a big account;
+            # hand the session over mid-scan too, not only between chats.
+            if should_yield is not None and should_yield():
+                yielded_in_scan = True
+                break
             entity = dialog.entity
             chat_id = marked_peer_id(entity)
             if chat_id in seen_ids:
@@ -969,6 +975,13 @@ async def sync_all(
     report["enumerated"] = True
 
     db.mark_chats_seen(seen_rows)
+    if yielded_in_scan:
+        # The scan did not reach its stop point: keep the old watermark so
+        # the next pass covers the rest; changes seen so far stay pending.
+        report["yielded"] = True
+        report["deferred"] = len(work)
+        _record_last_pass(db, started, report)
+        return report
     db.set_meta(_META_LAST_SCAN, started.isoformat())
     if stopped_early:
         # Chats an earlier pass saw change (or left with gaps) that this
@@ -1073,23 +1086,25 @@ async def sync_all(
             jitter = delay * random.uniform(-0.2, 0.2)
             await asyncio.sleep(delay + jitter)
 
+    _record_last_pass(db, started, report)
+    return report
+
+
+def _record_last_pass(db: MessageDB, started: datetime, report: dict) -> None:
+    keys = (
+        "mode", "scanned", "unchanged", "synced", "deferred",
+        "yielded", "failed", "new_messages",
+    )
     db.set_meta(
         META_LAST_PASS,
         json.dumps(
             {
                 "started_at": started.isoformat(),
                 "finished_at": datetime.now(timezone.utc).isoformat(),
-                **{
-                    k: report[k]
-                    for k in (
-                        "mode", "scanned", "unchanged", "synced", "deferred",
-                        "yielded", "failed", "new_messages",
-                    )
-                },
+                **{k: report[k] for k in keys},
             }
         ),
     )
-    return report
 
 
 async def listen(
