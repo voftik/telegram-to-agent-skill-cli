@@ -31,6 +31,8 @@ blocks interactive commands.
 - Autosync: default interval 5 minutes (was 15); `refresh.log` gets one
   timestamped line per pass (mode, duration, dialogs scanned, chats
   fetched); `tg autosync status` shows the last pass
+- Security: dependency floors raised to `pypdf>=6.21.4` and
+  `pyasn1>=0.6.5` (new advisories flagged by `pip-audit`)
 
 ## 0.8.0 (2026-08-27) — fork: telegram-to-agent-skill-cli
 

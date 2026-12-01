@@ -32,12 +32,12 @@ dependencies = [
     "rich>=13.0",
     "python-dotenv>=1.0",
     "pyyaml>=6.0",
-    "pypdf>=4.0",
+    "pypdf>=6.21.4",    # pip-audit: PYSEC-2026-4153..4160, CVE-2026-1137xx/1155xx/1192xx
     "openpyxl>=3.1",
     # PEP 440 version comparison for `tg update` — never hand-rolled:
     "packaging>=23",
     # Security floors for transitive dependencies (audit #36):
-    "pyasn1>=0.6.4",    # PYSEC-2026-2263 (via telethon→rsa)
+    "pyasn1>=0.6.5",    # PYSEC-2026-2263, CVE-2026-119194..119197 (via telethon→rsa)
     "pygments>=2.20.0",  # PYSEC-2026-2987 (via rich)
 ]
 
