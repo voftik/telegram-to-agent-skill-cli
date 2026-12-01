@@ -3,12 +3,21 @@ name: Release
 on:
   push:
     tags: ["v*.*.*"]
+  # Publish an existing release tag to npm only (e.g. after npm auth was
+  # fixed). PyPI and the GitHub release are left untouched.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to publish to npm, e.g. v0.9.0"
+        required: true
 
 jobs:
   checks:
+    if: github.event_name == 'push'
     uses: ./.github/workflows/ci.yml
 
   guard:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,24 +56,35 @@ jobs:
 
   publish-npm:
     # The launcher installs from PyPI, so it publishes only after PyPI has
-    # the release.
+    # the release. Auth is npm Trusted Publishing (OIDC): no NPM_TOKEN to
+    # expire. The npm package must list this repo + release.yml as its
+    # trusted publisher (npmjs.com → package Settings → Trusted Publisher).
     needs: publish-pypi
+    if: ${{ !cancelled() && (needs.publish-pypi.result == 'success' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-latest
     permissions:
+      contents: read
       id-token: write
+    env:
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
     steps:
+      - name: Tag must be a stable vX.Y.Z
+        run: |
+          echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || { echo "bad tag: $TAG"; exit 1; }
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
           registry-url: "https://registry.npmjs.org"
+      - name: npm with Trusted Publishing support (>= 11.5.1)
+        run: npm install -g "npm@^11.5.1" && npm --version
       - name: Stamp version and publish
         working-directory: npm
         run: |
-          npm version "${GITHUB_REF_NAME#v}" --no-git-tag-version
+          npm version "${TAG#v}" --no-git-tag-version
           npm publish --access public --provenance
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
   github-release:
     needs: publish-pypi

@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## Unreleased
+
+- Release: the npm launcher publishes via npm Trusted Publishing (GitHub
+  OIDC) instead of an `NPM_TOKEN` secret, so publishing no longer breaks
+  when a token expires. `Release` can also be run manually
+  (`workflow_dispatch`, input `tag`) to publish an existing tag to npm only
+
 ## 0.9.0 (2026-12-01) — delta refresh
 
 Refresh passes fetch only chats that changed; background sync no longer

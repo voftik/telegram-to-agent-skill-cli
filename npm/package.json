@@ -10,5 +10,8 @@
   "engines": { "node": ">=18" },
   "keywords": ["telegram", "claude-code", "codex", "agent", "skill", "cli", "telethon"],
   "license": "Apache-2.0",
-  "repository": "github:voftik/telegram-to-agent-skill-cli"
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/voftik/telegram-to-agent-skill-cli.git"
+  }
 }
